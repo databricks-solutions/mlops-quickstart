@@ -33,7 +33,10 @@ Use this skill whenever the user wants to:
 
 Update for the new problem type:
 
-- Point `eval_data` at the holdout / golden dataset for the new model.
+- Point `eval_data` at the holdout / golden dataset for the new model. Keep
+  it wrapped as an MLflow dataset (`mlflow.data.from_pandas(df, name=...,
+  targets=target)`), so the evaluation run logs it as a named input with its
+  targets. Do not also pass a top-level `targets=` to `evaluate()`.
 - Set `target` to the new label column (drop entirely for clustering).
 - Set `model_type` correctly for `mlflow.evaluate`:
   - `"classifier"` for classification.
@@ -127,9 +130,9 @@ the three-level UC reference convention from `mlops-quickstart-overview`.
   principal) needs `Use` permission on whichever budget policy the
   workspace assigns to model-serving endpoints. Surface this requirement
   in the rollout checklist.
-- **Best-historical-run trap in training**: the training notebook
-  registers the highest-`test_accuracy` historical run, not the latest
-  run. If you bump a DBR-shipped library version (scikit-learn, etc.) in
+- **Best-historical-model trap in training**: the training notebook
+  registers the highest-`test_accuracy` historical LoggedModel, not the
+  latest one. If you bump a DBR-shipped library version (scikit-learn, etc.) in
   `requirements.txt`, the eval task can fail loading an older artifact
   pickled with a different version. See `manage-dependencies` for the
   pinning policy.
