@@ -86,32 +86,44 @@ for criterion, value in APPROVAL_CRITERIA.items():
 
 # COMMAND ----------
 
-# Get latest runs with evaluation metrics
-runs = client.search_runs(
-    experiment_names=[f"/{pd.io.sql.get_user()}/iris_model_{catalog_name}" if False else "*"],
-    filter_string="tags.mlflow.loggedModel = 'true'",
-    max_results=100
-)
+# Read the evaluation metrics from the LoggedModel behind each model version (MLflow 3 pattern).
+# The evaluation notebook linked them to the eval dataset, so filter on that name.
+# TODO: Keep this in sync with EVAL_DATASET_NAME in the evaluation notebook
+EVAL_DATASET_NAME = "eval"
 
-if not runs:
-    print("No evaluation runs found. Running evaluation notebook...")
-    raise Exception("Please run evaluation notebook first")
+def get_eval_metrics(model_version):
+    logged_model = mlflow.get_logged_model(model_version.model_id)
+    return {
+        m.key: m.value
+        for m in sorted(logged_model.metrics or [], key=lambda m: m.timestamp)  # latest value wins
+        if m.dataset_name == EVAL_DATASET_NAME
+    }
 
-# Get the most recent run with evaluation metrics
-latest_run = runs[0]
-metrics = latest_run.data.metrics
+metrics = get_eval_metrics(challenger_version)
+if not metrics:
+    raise Exception(
+        f"No '{EVAL_DATASET_NAME}' metrics found on LoggedModel {challenger_version.model_id}. "
+        "Please run the evaluation notebook first."
+    )
 
-print(f"\nEvaluation Metrics (from run {latest_run.info.run_id[:8]}):")
-challenger_accuracy = metrics.get('challenger_accuracy', 'N/A')
-challenger_f1 = metrics.get('challenger_f1_score', 'N/A')
+print(f"\nEvaluation Metrics (from LoggedModel {challenger_version.model_id}):")
+challenger_accuracy = metrics.get('eval_accuracy', 'N/A')
+challenger_f1 = metrics.get('eval_f1_score', 'N/A')
 print(f"  Challenger Accuracy: {challenger_accuracy}")
 print(f"  Challenger F1 Score: {challenger_f1}")
 
-if 'champion_accuracy' in metrics:
-    champion_accuracy = metrics.get('champion_accuracy')
-    improvement = champion_accuracy - challenger_accuracy if isinstance(challenger_accuracy, float) else None
+improvement = None
+try:
+    champion_version = client.get_model_version_by_alias(model_name, "champion")
+    champion_metrics = get_eval_metrics(champion_version)
+except Exception:
+    champion_metrics = {}  # no champion yet (first deployment)
+
+if 'eval_accuracy' in champion_metrics and isinstance(challenger_accuracy, float):
+    champion_accuracy = champion_metrics['eval_accuracy']
+    improvement = challenger_accuracy - champion_accuracy
     print(f"  Champion Accuracy: {champion_accuracy}")
-    print(f"  Improvement: {improvement}")
+    print(f"  Improvement: {improvement:+.4f}")
 
 # COMMAND ----------
 
@@ -141,7 +153,7 @@ if isinstance(challenger_f1, (int, float)):
         )
 
 # Check improvement over champion
-if 'champion_accuracy' in metrics and improvement is not None:
+if improvement is not None:
     if improvement < APPROVAL_CRITERIA['improvement_over_champion']:
         approval_decision = False
         rejection_reasons.append(

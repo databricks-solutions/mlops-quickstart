@@ -50,6 +50,8 @@ try:
     client = mlflow.tracking.MlflowClient()
     challenger_version = client.get_model_version_by_alias(model_name, "challenger")
     print(f"✓ Loaded @challenger: version {challenger_version.version}")
+    # MLflow 3: every UC model version points back to the LoggedModel it was registered from
+    print(f"  LoggedModel: {challenger_version.model_id}")
     print(f"  Status: {challenger_version.status}")
 except Exception as e:
     print(f"❌ Could not find @challenger model: {e}")
@@ -85,6 +87,13 @@ X_train, X_test, y_train, y_test = train_test_split(
 )
 
 print(f"Test set: {len(X_test)} rows")
+
+# Wrap the evaluation data as a named MLflow dataset, so the metrics below are linked to it.
+# TODO: Rename the dataset. The approval notebook reads metrics by this name (EVAL_DATASET_NAME).
+EVAL_DATASET_NAME = "eval"
+eval_dataset = mlflow.data.from_pandas(
+    X_test.assign(**{target_col: y_test}), name=EVAL_DATASET_NAME, targets=target_col
+)
 
 # COMMAND ----------
 
@@ -151,26 +160,30 @@ except Exception as e:
 # MAGIC %md
 # MAGIC ## Step 5: Log evaluation results to MLflow
 # MAGIC
-# MAGIC Log evaluation metrics so they're tracked in the model registry.
+# MAGIC Link each model's evaluation metrics to its **LoggedModel** and to the evaluation dataset
+# MAGIC (`log_metrics(model_id=..., dataset=...)`, the MLflow 3 pattern). The approval notebook reads them back from the LoggedModel.
 
 # COMMAND ----------
 
-# Start MLflow run to log evaluation results
-with mlflow.start_run() as run:
-    # Log challenger metrics
-    for metric, value in challenger_metrics.items():
-        mlflow.log_metric(f"challenger_{metric}", value)
+with mlflow.start_run(run_name=f"evaluation_v{challenger_version.version}") as run:
+    # Link challenger metrics to the challenger's LoggedModel and the eval dataset
+    mlflow.log_metrics(
+        metrics={f"eval_{metric}": value for metric, value in challenger_metrics.items()},
+        model_id=challenger_version.model_id,
+        dataset=eval_dataset,
+    )
 
-    # Log champion metrics if exists
     if champion_exists:
-        for metric, value in champion_metrics.items():
-            mlflow.log_metric(f"champion_{metric}", value)
-
-        # Log improvement
+        # Re-score the champion on the same eval dataset, so the comparison is like for like
+        mlflow.log_metrics(
+            metrics={f"eval_{metric}": value for metric, value in champion_metrics.items()},
+            model_id=champion_version.model_id,
+            dataset=eval_dataset,
+        )
         accuracy_improvement = challenger_metrics['accuracy'] - champion_metrics['accuracy']
         mlflow.log_metric("accuracy_improvement", accuracy_improvement)
 
-    print(f"✓ Logged evaluation results to MLflow run: {run.info.run_id}")
+    print(f"✓ Logged evaluation results to LoggedModel {challenger_version.model_id} (run {run.info.run_id})")
 
 # COMMAND ----------
 

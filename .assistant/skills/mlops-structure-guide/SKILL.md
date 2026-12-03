@@ -107,7 +107,7 @@ Create a map of your notebook's cells to these stages.
 - Make it **idempotent**: check if table exists before deciding to create vs. append/overwrite.
 - Accept `catalog_name` and `schema_name` as widgets so it's reusable across environments.
 
-**Template reference:** See `assets/notebook-template-data-ingestion.ipynb`
+**Template reference:** See `assets/notebook-template-data-ingestion.py`
 
 **Example transformation:**
 
@@ -146,12 +146,13 @@ print(f"✓ Ingested {spark_df.count()} rows to {table_name}")
 **Key principles:**
 - Accept `catalog_name`, `schema_name`, and `model_version` as widgets.
 - Read from the feature table created by Stage 1.
-- Log all metrics to MLflow (accuracy, F1, ROC-AUC, etc.).
+- Log the model as an MLflow 3 **LoggedModel** (`log_model(name=...)`, not `artifact_path`) and link its metrics to it with `log_metrics(model_id=..., dataset=...)`.
+- Register from the LoggedModel URI `models:/<model_id>` (not `runs:/<run_id>/model`).
 - Register **every** training run with the `@challenger` alias — **never** use `@champion` from training.
 - Keep the model signature inferred (let `infer_signature` drive it).
 - Use a user-scoped MLflow experiment to avoid collisions: `/{user}/{model}_{catalog}`.
 
-**Template reference:** See `assets/notebook-template-model-training.ipynb`
+**Template reference:** See `assets/notebook-template-model-training.py`
 
 **Example transformation:**
 
@@ -191,19 +192,26 @@ model.fit(X_train, y_train)
 
 accuracy = model.score(X_test, y_test)
 
-# Log to MLflow
+# Log to MLflow as a LoggedModel (MLflow 3)
+mlflow.set_registry_uri("databricks-uc")
 with mlflow.start_run():
-    mlflow.log_metric("accuracy", accuracy)
-    mlflow.sklearn.log_model(model, artifact_path="model", 
-                             signature=mlflow.models.infer_signature(X_train, y_train))
-    
-    # Register with @challenger alias
-    model_uri = "runs:/{}/model".format(mlflow.active_run().info.run_id)
-    model_name = f"{catalog_name}.{schema_name}.iris_model"
-    registered_model = mlflow.register_model(model_uri, model_name)
-    client = mlflow.tracking.MlflowClient()
-    client.set_registered_model_alias(model_name, "challenger", registered_model.version)
-    print(f"✓ Registered model {model_name} version {registered_model.version} as @challenger")
+    model_info = mlflow.sklearn.log_model(
+        sk_model=model,
+        name="iris_model",  # MLflow 3 uses `name`, not `artifact_path`
+        params={"random_state": 42},
+        signature=mlflow.models.infer_signature(X_train, model.predict(X_train)),
+        input_example=X_train.head(),
+    )
+    # Link the metrics to the LoggedModel and to the dataset they were computed on
+    test_dataset = mlflow.data.from_pandas(X_test.assign(target=y_test), name="test", targets="target")
+    mlflow.log_metrics({"test_accuracy": accuracy}, model_id=model_info.model_id, dataset=test_dataset)
+
+# Register the LoggedModel with the @challenger alias
+model_name = f"{catalog_name}.{schema_name}.iris_model"
+registered_model = mlflow.register_model(f"models:/{model_info.model_id}", model_name)
+client = mlflow.MlflowClient()
+client.set_registered_model_alias(model_name, "challenger", registered_model.version)
+print(f"✓ Registered model {model_name} version {registered_model.version} as @challenger")
 ```
 
 ---
@@ -229,7 +237,7 @@ with mlflow.start_run():
 - Fetch the `@challenger` model
 - Compare metrics vs. `@champion` (if it exists)
 - Compute evaluation metrics (e.g., ROC curve, confusion matrix)
-- Log results to MLflow
+- Link the evaluation metrics to the challenger's LoggedModel: `log_metrics(model_id=challenger_version.model_id, dataset=eval_dataset)`
 - **On first run:** Connect the deployment job to the registered model
   ```python
   client = mlflow.tracking.MlflowClient()
@@ -237,7 +245,7 @@ with mlflow.start_run():
   ```
 
 **2_model_approval.ipynb:**
-- Read evaluation metrics from stage 1
+- Read evaluation metrics from stage 1 off the LoggedModel: `mlflow.get_logged_model(challenger_version.model_id).metrics`
 - Check against approval criteria (e.g., accuracy > 95%)
 - If criteria met: set an approval tag
 - If not: fail with a clear message
@@ -262,16 +270,18 @@ challenger_version = client.get_model_version_by_alias(model_name, "challenger")
 challenger_uri = f"models:/{model_name}@challenger"
 challenger_model = mlflow.pyfunc.load_model(challenger_uri)
 
-# Run evaluation...
+# Run evaluation and link the metrics to the challenger's LoggedModel
 accuracy = evaluate_model(challenger_model, test_data)
-mlflow.log_metric("challenger_accuracy", accuracy)
+eval_dataset = mlflow.data.from_pandas(test_data, name="eval", targets="target")
+with mlflow.start_run():
+    mlflow.log_metrics({"eval_accuracy": accuracy}, model_id=challenger_version.model_id, dataset=eval_dataset)
 
 # 2_model_approval.ipynb
 challenger_version = client.get_model_version_by_alias(model_name, "challenger")
-runs = client.search_runs(experiment_ids=[...], filter_string=f"tags.version = {challenger_version.version}")
-metrics = runs[0].data.metrics
+logged_model = mlflow.get_logged_model(challenger_version.model_id)
+metrics = {m.key: m.value for m in logged_model.metrics if m.dataset_name == "eval"}
 
-if metrics['challenger_accuracy'] > 0.95:
+if metrics['eval_accuracy'] > 0.95:
     client.set_model_version_tag(model_name, challenger_version.version, "approval_status", "approved")
     print("✓ Model approved for deployment")
 else:
@@ -302,7 +312,7 @@ else:
 - Make it idempotent: append/overwrite predictions based on your use case.
 - Log inference metadata (timestamp, row count, model version used).
 
-**Template reference:** See `assets/notebook-template-batch-inference.ipynb`
+**Template reference:** See `assets/notebook-template-batch-inference.py`
 
 **Example transformation:**
 
@@ -344,15 +354,15 @@ Using the templates from `assets/`, create these notebooks in your repository:
 ```
 notebooks/
 ├── 1_data_preprocessing/
-│   └── data_ingestion.ipynb           (based on notebook-template-data-ingestion.ipynb)
+│   └── data_ingestion.ipynb           (based on notebook-template-data-ingestion.py)
 ├── 2_model_training_and_deployment/
-│   ├── model_training.ipynb           (based on notebook-template-model-training.ipynb)
+│   ├── model_training.ipynb           (based on notebook-template-model-training.py)
 │   └── model_deployment/
-│       ├── 1_model_evaluation.ipynb   (based on notebook-template-model-evaluation.ipynb)
-│       ├── 2_model_approval.ipynb     (based on notebook-template-model-approval.ipynb)
-│       └── 3_model_deployment.ipynb   (based on notebook-template-model-deployment.ipynb)
+│       ├── 1_model_evaluation.ipynb   (based on notebook-template-model-evaluation.py)
+│       ├── 2_model_approval.ipynb     (based on notebook-template-model-approval.py)
+│       └── 3_model_deployment.ipynb   (based on notebook-template-model-deployment.py)
 └── 3_inference/
-    └── batch_inference.ipynb          (based on notebook-template-batch-inference.ipynb)
+    └── batch_inference.ipynb          (based on notebook-template-batch-inference.py)
 ```
 
 **Adaptation steps:**

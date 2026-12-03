@@ -66,8 +66,9 @@ import pandas as pd
 # TODO: Change "iris_data" to your feature table name
 table_name = f"{catalog_name}.{schema_name}.iris_data"
 
-# Load data
-df = spark.read.table(table_name).toPandas()
+# Load data. mlflow.data.load_delta keeps a reference to the UC table so the run records lineage to it.
+train_source = mlflow.data.load_delta(table_name=table_name)
+df = train_source.df.toPandas()
 
 print(f"Loaded {len(df)} rows from {table_name}")
 print(f"\nColumns: {df.columns.tolist()}")
@@ -158,52 +159,86 @@ print(f"Recall:    {recall:.4f}")
 # MAGIC %md
 # MAGIC ## Step 6: Log to MLflow and register model
 # MAGIC
+# MAGIC MLflow 3 pattern ([Track and compare models using MLflow Logged Models](https://docs.databricks.com/aws/en/mlflow/logged-model)):
+# MAGIC 1. `log_model(name=...)` creates a **LoggedModel**: a first-class entity with its own ID, params, and metrics.
+# MAGIC 2. `log_metrics(model_id=..., dataset=...)` links the metrics to that LoggedModel and to the dataset they were computed on.
+# MAGIC 3. `register_model("models:/<model_id>", ...)` registers the LoggedModel in Unity Catalog.
+# MAGIC
 # MAGIC Register the model with the `@challenger` alias. The deployment pipeline will promote it to `@champion` after evaluation.
 
 # COMMAND ----------
 
-# Start MLflow run
-with mlflow.start_run():
-    # Log parameters
-    mlflow.log_param("algorithm", "DecisionTreeClassifier")
-    mlflow.log_param("max_depth", 5)
-    mlflow.log_param("test_size", 0.2)
+from mlflow.models.signature import infer_signature
 
-    # Log metrics
-    mlflow.log_metric("accuracy", accuracy)
-    mlflow.log_metric("f1_score", f1)
-    mlflow.log_metric("precision", precision)
-    mlflow.log_metric("recall", recall)
+# Register models in Unity Catalog (the Databricks default in MLflow 3; set it explicitly)
+mlflow.set_registry_uri("databricks-uc")
 
-    # Log model with signature
-    signature = mlflow.models.infer_signature(X_train, y_train)
-    mlflow.sklearn.log_model(
-        model,
-        artifact_path="model",
-        signature=signature
+# TODO: Change "iris_model" to your model name
+model_short_name = "iris_model"
+model_name = f"{catalog_name}.{schema_name}.{model_short_name}"
+
+# TODO: Keep these in sync with the hyperparameters you passed to the model in Step 4
+params = {"algorithm": "DecisionTreeClassifier", "max_depth": 5, "random_state": 42, "test_size": 0.2}
+
+with mlflow.start_run() as run:
+    # Log the model as a LoggedModel. MLflow 3 uses `name` (not `artifact_path`).
+    # Unity Catalog needs a signature: infer it from the inputs and the model's outputs.
+    model_info = mlflow.sklearn.log_model(
+        sk_model=model,
+        name=model_short_name,
+        params=params,
+        signature=infer_signature(X_train, model.predict(X_train)),
+        input_example=X_train.head(),
     )
 
-    run_id = mlflow.active_run().info.run_id
-    model_uri = f"runs:/{run_id}/model"
-
-    # Register model with @challenger alias
-    # TODO: Change "iris_model" to your model name
-    model_name = f"{catalog_name}.{schema_name}.iris_model"
-
-    registered_model = mlflow.register_model(model_uri, model_name)
-
-    # Set @challenger alias
-    client = mlflow.tracking.MlflowClient()
-    client.set_registered_model_alias(
-        model_name,
-        "challenger",
-        registered_model.version
+    # Link the test metrics to the LoggedModel and to the test dataset.
+    # TODO: Rename the dataset and keep the metric names in sync with Step 5
+    test_dataset = mlflow.data.from_pandas(
+        X_test.assign(**{target_col: y_test}), name="test", targets=target_col
+    )
+    mlflow.log_metrics(
+        metrics={
+            "test_accuracy": accuracy,
+            "test_f1_score": f1,
+            "test_precision": precision,
+            "test_recall": recall,
+        },
+        model_id=model_info.model_id,
+        dataset=test_dataset,
     )
 
-    print(f"✓ Registered model {model_name} version {registered_model.version}")
-    print(f"✓ Set @challenger alias")
-    print(f"\nModel URI: {model_uri}")
-    print(f"Run ID: {run_id}")
+    # Log the feature table as the run's input, for lineage
+    mlflow.log_input(train_source, context="training")
+
+print(f"✓ Logged model {model_info.model_id} from run {run.info.run_id}")
+
+# COMMAND ----------
+
+# Register the LoggedModel you just trained and give it the @challenger alias.
+# Use the LoggedModel URI (models:/<model_id>), the MLflow 3 replacement for runs:/<run_id>/model.
+registered_model = mlflow.register_model(f"models:/{model_info.model_id}", model_name)
+
+client = mlflow.MlflowClient()
+client.set_registered_model_alias(model_name, "challenger", registered_model.version)
+
+print(f"✓ Registered model {model_name} version {registered_model.version}")
+print(f"✓ Set @challenger alias")
+
+# Optional: register the best LoggedModel in the experiment instead of the one you just trained.
+# Rank only on metrics computed on the same dataset, so scores from different test splits never compete:
+#
+# best_model = mlflow.search_logged_models(
+#     experiment_ids=[mlflow.get_experiment_by_name(experiment_path).experiment_id],
+#     filter_string="metrics.test_accuracy > 0",
+#     datasets=[{"dataset_name": "test", "dataset_digest": test_dataset.digest}],
+#     order_by=[
+#         {"field_name": "metrics.test_accuracy", "ascending": False, "dataset_name": "test", "dataset_digest": test_dataset.digest},
+#         {"field_name": "creation_time", "ascending": False},
+#     ],
+#     max_results=1,
+#     output_format="list",
+# )[0]
+# registered_model = mlflow.register_model(f"models:/{best_model.model_id}", model_name)
 
 # COMMAND ----------
 

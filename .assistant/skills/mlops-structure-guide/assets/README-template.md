@@ -396,15 +396,14 @@ Edit `notebooks/2_model_training_and_deployment/model_training.ipynb`:
 from sklearn.metrics import mean_squared_error, r2_score
 rmse = np.sqrt(mean_squared_error(y_test, y_pred))
 r2 = r2_score(y_test, y_pred)
-mlflow.log_metric("rmse", rmse)
-mlflow.log_metric("r2", r2)
+mlflow.log_metrics({"test_rmse": rmse, "test_r2": r2}, model_id=model_info.model_id, dataset=test_dataset)
 ```
 
 **For Classification:**
 ```python
 from sklearn.metrics import roc_auc_score, precision_recall_curve
 roc_auc = roc_auc_score(y_test, y_pred_proba)
-mlflow.log_metric("roc_auc", roc_auc)
+mlflow.log_metrics({"test_roc_auc": roc_auc}, model_id=model_info.model_id, dataset=test_dataset)
 ```
 
 ### Change approval criteria
