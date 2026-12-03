@@ -42,9 +42,14 @@ Use this skill whenever the user wants to:
    - Classification → `accuracy`, `f1`, `precision`, `recall`, `roc_auc`.
    - Clustering → `silhouette_score`, `davies_bouldin_score`.
 
-4. **Update best-run selection.** Change `selected_metric` to the metric you
-   actually optimize, and flip the direction (`maximize` vs `minimize`)
-   accordingly.
+4. **Update best-model selection.** The notebook picks the best MLflow 3
+   LoggedModel with `mlflow.search_logged_models(order_by=[...])` and
+   registers it from `models:/<model_id>` (MLflow 3 prefers this over the
+   `runs:/<run_id>/model` URI). Change `selected_metric` to the metric you
+   actually optimize, and flip `"ascending"` for metrics you minimize (e.g.
+   RMSE). Log that metric with `mlflow.log_metrics(..., model_id=model_info.model_id,
+   dataset=...)` after `log_model(name=...)`, so it is linked to the
+   LoggedModel and can be searched.
 
 5. **Rename the registered model.** Update `model_name` (currently
    `iris_model`) and keep the three-level reference
@@ -81,7 +86,7 @@ collisions when multiple developers train in parallel. See
   forecast plot. Track both point metrics (RMSE) and percentile errors
   (MAPE, sMAPE).
 - **Hyperparameter search**: wrap runs inside a parent MLflow run and rely
-  on the existing best-run selection logic to pick the registered version.
+  on the existing best-model selection logic to pick the registered version.
 - **Deep learning**: log the model with `mlflow.pyfunc` or framework-native
   flavor (`mlflow.pytorch`, `mlflow.tensorflow`) — the rest of the pipeline
   is flavor-agnostic.
